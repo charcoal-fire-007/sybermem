@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
+from contextlib import closing
+from itertools import groupby
 from pathlib import Path
 from typing import TypeAlias
 import sqlite3
@@ -7,12 +10,20 @@ import sqlite3
 from .index import current_head, index_db_path
 from .registry import load_registry
 from .retrieval import apply_successor_guidance, derive_continuity_metadata
-from .search_query import score_row, query_terms
-from .workspace_query import WorkspaceFilters, apply_workspace_filters, workspace_fts_query, workspace_guidance_query, workspace_like_query
+from .search_query import QueryTerms, score_row, query_terms
+from .workspace_query import (
+    WorkspaceFilters,
+    apply_workspace_filters,
+    workspace_fts_query,
+    workspace_guidance_query,
+    workspace_like_query,
+)
 
 
 SearchValue: TypeAlias = str | float
 SearchRow: TypeAlias = dict[str, SearchValue]
+WorkspaceRecord: TypeAlias = tuple[SearchValue | None, ...]
+_PROJECT_BATCH_SIZE = 500  # Stay below SQLite's 999-parameter limit on older builds.
 WORKSPACE_REBUILD_MESSAGE = "workspace index schema is stale or incompatible; run `sybermem index build`"
 REQUIRED_WORKSPACE_RECORD_COLUMNS = frozenset(
     {"project_id", "slug", "record_id", "type", "title", "content", "topics", "path", "created_at", "status", "superseded_by", "fixes", "implements", "related"}
@@ -29,45 +40,55 @@ def search_workspace(query: str, *, project: str | None = None, type_: str | Non
     db = index_db_path()
     if not db.is_file():
         raise FileNotFoundError("workspace index not built; run `sybermem index build`")
-    with sqlite3.connect(db) as conn:
+    results: list[SearchRow] = []
+    with closing(sqlite3.connect(db)) as conn:
         _ensure_workspace_schema(conn)
         terms = query_terms(query)
+        if not terms.all:
+            return []
         filters = WorkspaceFilters(project=project, type_=type_, project_status=project_status)
-
-        has_fts = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='records_fts'").fetchone()
-        if has_fts and terms.all:
-            sql, params = workspace_fts_query(terms)
-            sql, params = apply_workspace_filters(sql, params, filters)
-            try:
-                rows = conn.execute(sql, params).fetchall()
-            except sqlite3.OperationalError:
-                sql, params = workspace_like_query(terms)
-                sql, params = apply_workspace_filters(sql, params, filters)
-                rows = conn.execute(sql, params).fetchall()
-        else:
-            sql, params = workspace_like_query(terms)
-            sql, params = apply_workspace_filters(sql, params, filters)
-            rows = conn.execute(sql, params).fetchall()
-
-        guidance_sql, guidance_params = workspace_guidance_query()
-        guidance_sql, guidance_params = apply_workspace_filters(guidance_sql, guidance_params, filters)
-        guidance_rows = [_with_retrieval_metadata(_workspace_row(record), match_reason="") for record in conn.execute(guidance_sql, guidance_params).fetchall()]
-
-    results: list[SearchRow] = []
-    for record in rows:
-        row = _workspace_row(record)
-        row["score"] = 1.0
-        overlap = score_row(_score_input(row), terms)
-        if overlap is None:
-            continue
-        row["score"] = overlap.score
-        row["matched_fields"] = str(overlap.matched_fields)
-        enriched = _with_retrieval_metadata(row, match_reason=overlap.match)
-        enriched["match"] = overlap.match
-        results.append(enriched)
-    apply_successor_guidance(results, guidance_rows)
+        for record in _workspace_candidates(conn, terms, filters):
+            row = _workspace_row(record)
+            overlap = score_row(_score_input(row), terms)
+            if overlap is None:
+                continue
+            row["score"] = overlap.score
+            row["matched_fields"] = str(overlap.matched_fields)
+            enriched = _with_retrieval_metadata(row, match_reason=overlap.match)
+            enriched["match"] = overlap.match
+            results.append(enriched)
+        _apply_workspace_guidance(conn, results)
     results.sort(key=_relevance_sort_key)
     return results
+
+
+def _workspace_candidates(
+    conn: sqlite3.Connection, terms: QueryTerms, filters: WorkspaceFilters
+) -> Iterable[WorkspaceRecord]:
+    # SQLite's default FTS tokenizer keeps contiguous Chinese text together.
+    # Substring candidates let the scorer see embedded terms and mixed prompts.
+    if not terms.cjk:
+        sql, params = apply_workspace_filters(*workspace_fts_query(terms), filters)
+        try:
+            return conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            # Missing or incompatible FTS table. Fall back to canonical records.
+            pass
+    sql, params = apply_workspace_filters(*workspace_like_query(terms), filters)
+    return conn.execute(sql, params)
+
+
+def _apply_workspace_guidance(conn: sqlite3.Connection, results: list[SearchRow]) -> None:
+    # Legacy IDs recur across projects. Keep each project's graph separate
+    # and only read the graphs of projects that actually produced a hit.
+    hits: dict[str, list[SearchRow]] = {}
+    for row in results:
+        hits.setdefault(_text(row, "project_id"), []).append(row)
+    project_ids = list(hits)
+    for start in range(0, len(project_ids), _PROJECT_BATCH_SIZE):
+        sql, params = workspace_guidance_query(project_ids[start:start + _PROJECT_BATCH_SIZE])
+        for project_id, records in groupby(conn.execute(sql, params), key=lambda record: record[0]):
+            apply_successor_guidance(hits[project_id], [_workspace_row(record) for record in records])
 
 
 _MATCH_SPECIFICITY: dict[str, int] = {"record-id": 0, "relation": 1, "topic": 2, "keyword": 3}
@@ -115,7 +136,7 @@ def _ensure_workspace_schema(conn: sqlite3.Connection) -> None:
         raise WorkspaceIndexIncompatibleError
 
 
-def _workspace_row(record: tuple[SearchValue | None, ...]) -> SearchRow:
+def _workspace_row(record: WorkspaceRecord) -> SearchRow:
     return {
         "project_id": record[0] or "",
         "slug": record[1] or "",

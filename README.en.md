@@ -141,7 +141,7 @@ implements: [requirement-002]
 
 - project registry
 - workspace SQLite FTS5 search index: `sybermem index build`
-- workspace search with project, type, and status filters
+- Filter workspace searches by project, record type, and project status. For example, `sybermem search "缓存" --scope workspace --type decision` finds decisions with titles such as “分布式缓存设计”. Fixes and successor records are resolved within each project, even when projects reuse legacy IDs.
 - recovery guidance for missing, incompatible, or stale indexes
 - portfolio view: `sybermem portfolio`
 - cross-project view: `sybermem portfolio` aggregates each registered project (phase, open bugs/requirements, digest coverage, latest record date) read-only from the Hub registry — no separate Team repo or publish pipeline

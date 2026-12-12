@@ -14,6 +14,30 @@ from sybermem_core.retrieval import (
 from sybermem_core.search_query import query_terms, score_row
 
 
+def test_fixes_are_indexed_once_for_many_hits() -> None:
+    reads = 0
+
+    class CountingRow(dict):
+        def get(self, key, default=None):
+            nonlocal reads
+            if key == "fixes":
+                reads += 1
+            return super().get(key, default)
+
+    rows = [CountingRow(record_id=f"bug-{i:03}") for i in range(40)]
+    for day in (2, 3, 1):
+        rows.append(CountingRow(
+            record_id=f"change-{day:03}", created_at=f"2026-09-{day:02}",
+            fixes="[bug-001, bug-011]", lifecycle="active", freshness="current",
+        ))
+    hits = [dict(row) for row in rows]
+    apply_successor_guidance(hits, rows)
+
+    assert hits[1]["successor_record"] == hits[11]["successor_record"] == "change-003"
+    assert "successor_record" not in hits[2]
+    assert reads <= len(rows)
+
+
 def test_search_scores_supersedes_as_a_relation() -> None:
     target = "decision-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     scored = score_row(
