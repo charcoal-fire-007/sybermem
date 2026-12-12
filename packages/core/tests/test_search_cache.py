@@ -1,5 +1,8 @@
 from pathlib import Path
 import time
+from unittest.mock import patch
+
+import pytest
 
 import sybermem_core.search as search_module
 from sybermem_core.search import search_project, _ROW_CACHE
@@ -99,3 +102,22 @@ def test_cached_search_results_are_stable(tmp_path: Path, monkeypatch) -> None:
 
     assert [r["record_id"] for r in first] == [r["record_id"] for r in second]
     assert len(first) == len(second)
+
+
+@pytest.mark.parametrize("query", ["change-001", "quantum teleportation", "cachetoken"])
+def test_recall_uses_a_single_record_snapshot(query, tmp_path: Path, monkeypatch) -> None:
+    write_project(tmp_path)
+    write_record(tmp_path, "2026-08-05-001-alpha.md", "alpha change", "cachetoken")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SYBERMEM_SEMANTIC_RECALL", "1")
+
+    with (
+        patch.object(search_module, "_load_all_rows", wraps=search_module._load_all_rows) as load,
+        patch.object(search_module, "semantic_scores", wraps=search_module.semantic_scores) as score,
+    ):
+        hints, reason = search_module.high_signal_recall_hints(query)
+
+    assert [row["record_id"] for row in hints] == (["change-001"] if query == "change-001" else [])
+    assert bool(reason) == (not hints)
+    assert load.call_count == 1
+    assert score.call_count == 1

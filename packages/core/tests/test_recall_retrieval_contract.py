@@ -488,6 +488,22 @@ def test_project_search_resolves_uuid_backed_superseded_successor(tmp_path: Path
     assert row["current_guidance"] == f"Prefer successor {new_id} for current guidance."
 
 
+def test_uuid_with_numeric_prefix_does_not_link_to_legacy_id(tmp_path: Path, monkeypatch) -> None:
+    write_project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    bug_id = "bug-123ab8a0e44e4c41843b66bde8b7134a"
+    for rid in ("bug-123", bug_id):
+        write_record(tmp_path, "bugs", f"{rid}.md", ["type: bug", f"record_id: {rid}"], "Issue")
+    write_record(tmp_path, "changes", "fix.md", [
+        "type: change", "record_id: change-001", f"fixes: [{bug_id}]",
+    ], "Resolved the issue")
+
+    rows = search_project("change-001")
+    assert [row["record_id"] for row in rows] == ["change-001", bug_id]
+    assert rows[1]["successor_record"] == "change-001"
+    assert rows[0]["current_guidance"] == f"This record resolves {bug_id}."
+
+
 def test_project_search_resolves_uuid_backed_fixes_relation(tmp_path: Path, monkeypatch) -> None:
     # Given: a resolved UUID-backed bug and a later change using a UUID-backed fixes relation
     bug_id = "bug-6a3ab8a0e44e4c41843b66bde8b7134a"
@@ -602,6 +618,23 @@ def test_project_search_chases_superseded_fixer_to_active_replacement(tmp_path: 
     assert bug["current_record"] == "change-003"
     assert stale_fix["successor_record"] == "change-003"
     assert stale_fix["current_record"] == "change-003"
+
+
+def test_unmatched_archived_successor_is_not_current_guidance(tmp_path: Path, monkeypatch) -> None:
+    write_project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    write_record(tmp_path, "decisions", "old.md", [
+        "type: decision", "record_id: decision-001", "superseded_by: decision-002",
+    ], "Earlier proposal")
+    write_record(tmp_path, "decisions", "new.md", [
+        "type: decision", "record_id: decision-002",
+    ], "Replacement proposal")
+    index = tmp_path / ".sybermem" / "INDEX.md"
+    index.write_text("## Archived Conclusions\n- [decision-002] Expired\n", encoding="utf-8")
+    assert "successor_record" not in search_project("Earlier")[0]
+
+    index.write_text("# SyberMem Index\n", encoding="utf-8")
+    assert search_project("Earlier")[0]["successor_record"] == "decision-002"
 
 
 def test_project_search_omits_current_guidance_for_missing_superseded_target(tmp_path: Path, monkeypatch) -> None:

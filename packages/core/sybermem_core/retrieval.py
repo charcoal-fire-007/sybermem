@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import re
-from typing import Mapping, MutableMapping, Sequence, TypeAlias, TypedDict
+from typing import AbstractSet, Mapping, MutableMapping, Sequence, TypeAlias, TypedDict
 
 from .records import RECORD_ID_SUFFIX
 
 
 RetrievalValue: TypeAlias = str | float
+RetrievalRow: TypeAlias = Mapping[str, RetrievalValue]
 
 
 AUTO_TRAIL_MARKERS = (
@@ -132,14 +133,20 @@ def derive_continuity_metadata(
     }
 
 
-def apply_successor_guidance(rows: Sequence[MutableMapping[str, RetrievalValue]], all_rows: Sequence[Mapping[str, RetrievalValue]]) -> None:
-    by_id = {_row_text(row, 'record_id'): row for row in all_rows if _row_text(row, 'record_id')}
-    _derive_superseded_by_from_supersedes(all_rows, by_id)
+def apply_successor_guidance(
+    rows: Sequence[MutableMapping[str, RetrievalValue]],
+    all_rows: Sequence[RetrievalRow],
+    *,
+    archived_ids: AbstractSet[str] = frozenset(),
+) -> None:
+    if not rows:
+        return
+    index = _SuccessorIndex(all_rows, archived_ids)
     for row in rows:
-        successor_id = _successor_id(row, by_id)
+        successor_id = index.successor_id(row)
         if successor_id:
             row['successor_record'] = successor_id
-            row['successor_title'] = _row_text(by_id.get(successor_id, {}), 'title')
+            row['successor_title'] = _row_text(index.by_id[successor_id], 'title')
             row['current_record'] = successor_id
             row['current_guidance'] = f'Prefer successor {successor_id} for current guidance.'
             continue
@@ -184,43 +191,65 @@ def _derive_superseded_by_from_supersedes(
                 target['superseded_by'] = source_id
 
 
-def _successor_id(row: Mapping[str, RetrievalValue], by_id: Mapping[str, Mapping[str, RetrievalValue]]) -> str:
-    # `rows` may be enriched copies while `all_rows` is the canonical in-memory graph
-    # where the derived inverse edge was attached. Read the canonical row first so a
-    # derived `superseded_by` is visible to the result copy as well.
-    canonical = by_id.get(_row_text(row, 'record_id'), row)
-    direct = _first_record_id(_row_text(canonical, 'superseded_by') or _row_text(row, 'superseded_by'))
-    if direct:
-        return _resolve_current_id(direct, by_id, {_row_text(row, 'record_id')})
-    return _fix_successor_id(_row_text(row, 'record_id'), by_id, {_row_text(row, 'record_id')})
+class _SuccessorIndex:
+    """Index reverse fix links once per project, even for a query matching every row."""
 
+    def __init__(self, rows: Sequence[RetrievalRow], archived_ids: AbstractSet[str]) -> None:
+        self.by_id = {_row_text(row, 'record_id'): row for row in rows if _row_text(row, 'record_id')}
+        _derive_superseded_by_from_supersedes(rows, self.by_id)
+        self.fixes: dict[str, list[RetrievalRow]] = {}
+        for row in self.by_id.values():
+            for target in _record_ids(_row_text(row, 'fixes')):
+                self.fixes.setdefault(target, []).append(row)
+        self.archived_ids = archived_ids
+        self.current: dict[str, bool] = {}
 
-def _resolve_current_id(record_id: str, by_id: Mapping[str, Mapping[str, RetrievalValue]], visited: set[str]) -> str:
-    if not record_id or record_id in visited:
+    def _is_current(self, row: RetrievalRow) -> bool:
+        # Search supplies raw rows. Only linked targets need trust/lifecycle checks.
+        record_id = _row_text(row, 'record_id')
+        if record_id not in self.current:
+            metadata = row if 'freshness' in row else derive_continuity_metadata(
+                row, archived=record_id in self.archived_ids
+            )
+            self.current[record_id] = _is_current_target(metadata)
+        return self.current[record_id]
+
+    def successor_id(self, row: RetrievalRow) -> str:
+        record_id = _row_text(row, 'record_id')
+        # Only the canonical row carries the inverse derived from supersedes.
+        canonical = self.by_id.get(record_id, row)
+        direct = _first_record_id(_row_text(canonical, 'superseded_by') or _row_text(row, 'superseded_by'))
+        if direct:
+            return self._resolve_current_id(direct, {record_id})
+        return self._fix_successor_id(record_id, {record_id})
+
+    def _resolve_current_id(self, record_id: str, visited: set[str]) -> str:
+        if not record_id or record_id in visited:
+            return ''
+        row = self.by_id.get(record_id)
+        if row is None:
+            return ''
+        if self._is_current(row):
+            return record_id
+        next_visited = {*visited, record_id}
+        direct = _first_record_id(_row_text(row, 'superseded_by'))
+        if direct:
+            return self._resolve_current_id(direct, next_visited)
+        return self._fix_successor_id(record_id, next_visited)
+
+    def _fix_successor_id(self, record_id: str, visited: set[str]) -> str:
+        candidates = self.fixes.get(record_id)
+        if not candidates:
+            return ''
+        current = [row for row in candidates if self._is_current(row)]
+        if current:
+            newest = max(current, key=lambda candidate: _row_text(candidate, 'created_at'))
+            return _row_text(newest, 'record_id')
+        for row in sorted(candidates, key=lambda candidate: _row_text(candidate, 'created_at'), reverse=True):
+            resolved = self._resolve_current_id(_row_text(row, 'record_id'), visited)
+            if resolved:
+                return resolved
         return ''
-    row = by_id.get(record_id)
-    if row is None:
-        return ''
-    if _is_current_target(row):
-        return record_id
-    next_visited = {*visited, record_id}
-    direct = _first_record_id(_row_text(row, 'superseded_by'))
-    if direct:
-        return _resolve_current_id(direct, by_id, next_visited)
-    return _fix_successor_id(record_id, by_id, next_visited)
-
-
-def _fix_successor_id(record_id: str, by_id: Mapping[str, Mapping[str, RetrievalValue]], visited: set[str]) -> str:
-    candidates = [row for row in by_id.values() if record_id in _record_ids(_row_text(row, 'fixes'))]
-    current = [row for row in candidates if _is_current_target(row)]
-    if current:
-        newest = max(current, key=lambda candidate: _row_text(candidate, 'created_at'))
-        return _row_text(newest, 'record_id')
-    for row in sorted(candidates, key=lambda candidate: _row_text(candidate, 'created_at'), reverse=True):
-        resolved = _resolve_current_id(_row_text(row, 'record_id'), by_id, visited)
-        if resolved:
-            return resolved
-    return ''
 
 
 def _is_current_target(row: Mapping[str, RetrievalValue]) -> bool:

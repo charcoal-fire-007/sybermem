@@ -240,31 +240,28 @@ def _compact_match_allowed(score: float, match: str, matched_fields: int) -> boo
     return match in {"record-id", "relation", "semantic"} or (score >= 5 and matched_fields >= 2)
 
 
-def _add_semantic_supplement(query: str, lexical_rows: list[SearchRow]) -> list[SearchRow]:
+def _add_semantic_supplement(
+    query: str,
+    lexical_rows: list[SearchRow],
+    all_rows: list[SearchRow],
+    digest_coverage: dict[str, str],
+    archived_ids: set[str],
+) -> list[SearchRow]:
     """Append semantic-only recall candidates lexical scoring missed (E2, opt-in).
 
     Char n-gram cosine recovers synonym-ish / rephrased / typo'd hits. Supplements are
     tagged match="semantic" with a bounded score kept below the high-signal floor, so
     they surface in explicit search but never auto-inject on the recall hot path.
     """
-    root = resolve_project_root()
-    if root is None:
-        return lexical_rows
-    meta = parse_project_yaml(root)
-    project_id = meta.get("project_id", "")
-    slug = meta.get("slug", root.name)
-    all_rows = _load_all_rows(root, project_id, slug)
     scored = semantic_scores(query, [{"title": _text(r, "title"), "topics": _text(r, "topics"), "content": _text(r, "content")} for r in all_rows])
     if not scored:
         return lexical_rows
     seen = {_text(row, "record_id") for row in lexical_rows}
-    digest_coverage = _digest_coverage(all_rows)
-    archived_ids = _archived_record_ids(root)
     supplemented = list(lexical_rows)
     for index, similarity in scored:
         if similarity < SEMANTIC_SIMILARITY_FLOOR:
             break  # scored is descending; nothing further can clear the floor
-        row = all_rows[index]
+        row = dict(all_rows[index])
         record_id = _text(row, "record_id")
         if record_id in seen:
             continue
@@ -304,13 +301,14 @@ def high_signal_recall_hints(query: str, limit: int = 3) -> tuple[list[SearchRow
     why in one bounded phrase for local debug logging; it is never injected into the
     prompt. Current non-evidence relation expansions may follow qualifying seed rows.
     """
-    rows = compact_project_search(query, limit=limit)
+    candidates = _recall_candidates(query)
+    rows = _compact_rows(candidates, limit)
     high_signal = [row for row in rows if _is_high_signal(row)]
     if high_signal:
         seed_ids = {_text(row, "record_id") for row in high_signal if _text(row, "match") in {"record-id", "relation"}}
         expanded: list[SearchRow] = []
         expanded_seeds: set[str] = set()
-        for row in search_project(query):
+        for row in candidates:
             seed_id = _text(row, "expanded_from")
             if (
                 _text(row, "match") != "relation-expanded"
@@ -327,9 +325,8 @@ def high_signal_recall_hints(query: str, limit: int = 3) -> tuple[list[SearchRow
         return [*high_signal, *expanded][:limit], ""
     if rows:
         return [], "matched rows were keyword-only and below the high-signal floor"
-    diagnostic = compact_project_search(query, limit=limit, include_abstention=True)
-    if diagnostic and _text(diagnostic[0], "result") == "no_reliable_recall":
-        return [], _text(diagnostic[0], "reason")
+    if candidates:
+        return [], _text(compact_abstention_row(query, candidates), "reason")
     return [], "no candidate records matched the prompt"
 
 
@@ -346,27 +343,32 @@ def search_project(query: str) -> list[SearchRow]:
     all_rows = _load_all_rows(root, project_id, slug)
     digest_coverage = _digest_coverage(all_rows)
     archived_ids = _archived_record_ids(root)
-    guidance_rows = [_with_retrieval_metadata(row, match_reason="", related_digest=_related_digest(row, digest_coverage), archived=_text(row, "record_id") in archived_ids) for row in all_rows]
+    has_terms = bool(terms.all)
     for row in all_rows:
-        if not terms.all and _text(row, "record_id").lower() != q:
+        record_id = _text(row, "record_id")
+        exact_id = record_id.lower() == q
+        if not has_terms and not exact_id:
             continue
-        haystack = f"{_text(row, 'record_id')} {_text(row, 'title')} {_text(row, 'content')} {_text(row, 'topics')} {_text(row, 'fixes')} {_text(row, 'implements')} {_text(row, 'related')}".lower()
+        haystack = f"{record_id} {_text(row, 'title')} {_text(row, 'content')} {_text(row, 'topics')} {_text(row, 'fixes')} {_text(row, 'implements')} {_text(row, 'related')}".lower()
         if q in haystack:
-            row["score"] = 100.0 if _text(row, "record_id").lower() == q else 10.0
-            row["matched_fields"] = "1" if _text(row, "record_id").lower() == q else "2"
+            row["score"] = 100.0 if exact_id else 10.0
+            row["matched_fields"] = "1" if exact_id else "2"
             match = _match_type(query, row, terms)
-            enriched = _with_retrieval_metadata(row, match_reason=match, related_digest=_related_digest(row, digest_coverage), archived=_text(row, "record_id") in archived_ids)
-            enriched["match"] = match
-            results.append(enriched)
-            continue
-        overlap = score_row(_score_input(row), terms)
-        if overlap is not None:
+        else:
+            overlap = score_row(_score_input(row), terms)
+            if overlap is None:
+                continue
             _apply_overlap_score(row, overlap)
-            enriched = _with_retrieval_metadata(row, match_reason=overlap.match, related_digest=_related_digest(row, digest_coverage), archived=_text(row, "record_id") in archived_ids)
-            enriched["match"] = overlap.match
-            results.append(enriched)
+            match = overlap.match
+        enriched = _with_retrieval_metadata(
+            row, match_reason=match, related_digest=_related_digest(row, digest_coverage), archived=record_id in archived_ids
+        )
+        enriched["match"] = match
+        results.append(enriched)
     if _semantic_recall_enabled():
-        results = _add_semantic_supplement(query, results)
+        results = _add_semantic_supplement(query, results, all_rows, digest_coverage, archived_ids)
+    if not results:
+        return []
     expanded_rows, replaced_ids = expand_typed_relations(all_rows, results)
     if expanded_rows:
         results = [row for row in results if _text(row, "record_id") not in replaced_ids]
@@ -374,57 +376,43 @@ def search_project(query: str) -> list[SearchRow]:
             enriched = _with_retrieval_metadata(row, match_reason="relation-expanded", related_digest=_related_digest(row, digest_coverage), archived=_text(row, "record_id") in archived_ids)
             enriched["match"] = "relation-expanded"
             results.append(enriched)
-    apply_successor_guidance(results, guidance_rows)
+    apply_successor_guidance(results, all_rows, archived_ids=archived_ids)
     _annotate_digest_coverage(root, results)
     _annotate_conflicts(results)
     results.sort(key=_explicit_sort_key)
     return results
 
 
-def compact_project_search(query: str, limit: int = 3, *, include_abstention: bool = False) -> list[SearchRow]:
+def _recall_candidates(query: str) -> list[SearchRow]:
+    # Explicit search already scores every row and includes semantic supplements.
+    # Reuse that same snapshot for compact ranking, expansions and abstention.
     try:
-        rows = search_project(query)
+        return search_project(query)
     except ProjectRootNotFoundError:
         # Hot-path hook caller: degrade silently when outside a project root.
         return []
-    if not rows:
-        root = resolve_project_root()
-        if root is None:
-            return []
-        meta = parse_project_yaml(root)
-        project_id = meta.get("project_id", "")
-        slug = meta.get("slug", root.name)
-        terms = query_terms(query)
-        if not terms.is_meaningful:
-            return []
 
-        fallback_rows: list[SearchRow] = []
-        all_rows = _load_all_rows(root, project_id, slug)
-        digest_coverage = _digest_coverage(all_rows)
-        archived_ids = _archived_record_ids(root)
-        for row in all_rows:
-            overlap = score_row(_score_input(row), terms)
-            if overlap is not None and _compact_match_allowed(overlap.score, overlap.match, overlap.matched_fields):
-                _apply_overlap_score(row, overlap)
-                enriched = _with_retrieval_metadata(row, match_reason=overlap.match, related_digest=_related_digest(row, digest_coverage), archived=_text(row, "record_id") in archived_ids)
-                enriched["match"] = overlap.match
-                fallback_rows.append(enriched)
-        rows = fallback_rows
 
-    if _semantic_recall_enabled():
-        rows = _add_semantic_supplement(query, rows)
-
-    candidates = rows
-    rows = [row for row in rows if _text(row, "authority") != "evidence" and _compact_match_allowed(float(row.get("score", 0.0) or 0.0), _text(row, "match"), int(_text(row, "matched_fields") or "0"))]
-    has_current = any(_text(row, "freshness") in {"current", "conflicted"} for row in rows)
-    if not has_current:
-        rows = []
-    _annotate_conflicts(rows)
-    if not rows and include_abstention and candidates:
-        return [compact_abstention_row(query, candidates)]
+def _compact_rows(candidates: list[SearchRow], limit: int) -> list[SearchRow]:
+    rows = [
+        row for row in candidates
+        if _text(row, "authority") != "evidence" and _compact_match_allowed(
+            float(row.get("score", 0.0) or 0.0), _text(row, "match"), int(_text(row, "matched_fields") or "0")
+        )
+    ]
+    if not any(_text(row, "freshness") in {"current", "conflicted"} for row in rows):
+        return []
 
     rows.sort(key=_compact_sort_key)
     return rows[:limit]
+
+
+def compact_project_search(query: str, limit: int = 3, *, include_abstention: bool = False) -> list[SearchRow]:
+    candidates = _recall_candidates(query)
+    rows = _compact_rows(candidates, limit)
+    if not rows and include_abstention and candidates:
+        return [compact_abstention_row(query, candidates)]
+    return rows
 
 
 # E5: rank by match *specificity* before freshness/recency. Authority still leads (we
