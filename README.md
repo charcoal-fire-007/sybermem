@@ -141,7 +141,7 @@ implements: [requirement-002]
 
 - project registry
 - workspace SQLite FTS5 搜索索引：`sybermem index build`
-- workspace search 支持项目、类型和状态过滤
+- 跨项目搜索支持按项目、记录类型和项目状态筛选。运行 `sybermem search "缓存" --scope workspace --type decision` 也能找到标题含“分布式缓存设计”的决策。修复和替代关系只在记录所属项目内查找，避免旧编号重名时指向其他项目。
 - index 缺失、schema 过期或 stale 时给出恢复提示
 - portfolio 视图：`sybermem portfolio`
 - 跨项目组合视图：`sybermem portfolio` 基于 Hub registry 只读汇总各已注册项目的阶段、未决 bug/需求、digest 覆盖与最近记录日期（不需要单独的 Team 仓库或发布流程）

@@ -2,16 +2,74 @@ from pathlib import Path
 import sqlite3
 import sys
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sybermem_core import workspace_search as workspace_search_module
 from sybermem_core import index as index_module
-from sybermem_core.index import init_schema, rebuild_index
+from sybermem_core.index import init_schema, rebuild_index, rebuild_records_fts
 from sybermem_core.search import search_workspace
 
 
 def record_columns(conn: sqlite3.Connection) -> set[str]:
     return {row[1] for row in conn.execute("PRAGMA table_info(records)").fetchall()}
+
+
+@pytest.fixture
+def shared_index(tmp_path, monkeypatch):
+    db = tmp_path / "shared.db"
+    monkeypatch.setattr(workspace_search_module, "index_db_path", lambda: db)
+    with sqlite3.connect(db) as conn:
+        init_schema(conn)
+        conn.executemany("INSERT INTO projects(project_id, slug, status) VALUES (?, ?, ?)", [
+            ("p1", "alpha", "active"), ("p2", "beta", "archived"),
+        ])
+        conn.executemany(
+            """INSERT INTO records(project_id, slug, record_id, type, title, superseded_by, fixes)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            [
+                ("p1", "alpha", "decision-001", "decision", "Storage 缓存过期策略", "decision-002", ""),
+                ("p1", "alpha", "decision-002", "decision", "Alpha policy", "", ""),
+                ("p1", "alpha", "bug-001", "bug", "Storage issue", "", ""),
+                ("p2", "beta", "decision-001", "decision", "Storage 分布式缓存设计", "decision-002", ""),
+                ("p2", "beta", "decision-002", "decision", "Beta policy", "", ""),
+                ("p2", "beta", "change-001", "change", "Beta only fix", "", "bug-001"),
+            ],
+        )
+        rebuild_records_fts(conn)
+    return db
+
+
+def test_workspace_guidance_respects_project_boundaries(shared_index) -> None:
+    hits = search_workspace("storage")
+    assert {row["slug"]: row["successor_title"] for row in hits if row["type"] == "decision"} == {
+        "alpha": "Alpha policy", "beta": "Beta policy",
+    }
+    bug = next(row for row in hits if row["type"] == "bug")
+    assert "successor_record" not in bug
+
+
+def test_workspace_fallback_applies_filters_to_every_term(shared_index) -> None:
+    with sqlite3.connect(shared_index) as conn:
+        conn.execute("DROP TABLE records_fts")
+    hits = search_workspace("storage policy", project="alpha", type_="decision", project_status="active")
+    assert sorted((row["slug"], row["record_id"]) for row in hits) == [
+        ("alpha", "decision-001"), ("alpha", "decision-002"),
+    ]
+
+
+def test_workspace_matches_chinese_inside_unsplit_text(shared_index) -> None:
+    assert {row["slug"] for row in search_workspace("缓存")} == {"alpha", "beta"}
+    assert [row["slug"] for row in search_workspace("缓存 missing", project_status="active")] == ["alpha"]
+
+
+def test_workspace_long_fallback_query_keeps_all_terms_and_filters(shared_index) -> None:
+    with sqlite3.connect(shared_index) as conn:
+        conn.execute("DROP TABLE records_fts")
+    query = " ".join(f"absent{i}" for i in range(1100)) + " storage"
+    hits = search_workspace(query, project="beta")
+    assert [(row["slug"], row["record_id"]) for row in hits] == [("beta", "decision-001")]
 
 
 def test_init_schema_creates_relation_columns() -> None:
